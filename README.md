@@ -1,5 +1,7 @@
 # vynn-mcp
 
+mcp-name: io.github.beee003/vynn-mcp
+
 MCP server for [Vynn](https://the-vynn.com) — self-improving AI workflows & backtesting.
 
 ## Tools

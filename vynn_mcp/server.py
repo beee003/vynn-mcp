@@ -30,15 +30,20 @@ VYNN_API_URL = os.getenv("VYNN_API_URL", "https://astrai-compute.fly.dev")
 VYNN_BACKTEST_URL = os.getenv("VYNN_BACKTEST_URL", "https://the-vynn.com")
 
 
-def _api_key() -> str:
+def _load_config() -> dict:
+    """Load ~/.vynn/config.json if it exists."""
+    cfg = os.path.expanduser("~/.vynn/config.json")
+    if os.path.exists(cfg):
+        with open(cfg) as f:
+            return json.load(f)
+    return {}
+
+
+def _vynn_key() -> str:
+    """Get the Vynn API key (vynn_*) for backtest calls to the-vynn.com."""
     key = os.getenv("VYNN_API_KEY", "")
     if not key:
-        # Try ~/.vynn/config.json
-        cfg = os.path.expanduser("~/.vynn/config.json")
-        if os.path.exists(cfg):
-            with open(cfg) as f:
-                data = json.load(f)
-                key = data.get("api_key", "")
+        key = _load_config().get("api_key", "")
     if not key:
         raise ValueError(
             "VYNN_API_KEY not set. Get one at https://the-vynn.com or set the env var."
@@ -46,34 +51,49 @@ def _api_key() -> str:
     return key
 
 
+def _astrai_key() -> str:
+    """Get the Astrai API key (sk-astrai-*) for workflow/inference calls.
+
+    Falls back to the Vynn key if no Astrai key is configured.
+    """
+    key = os.getenv("ASTRAI_API_KEY", "")
+    if not key:
+        key = _load_config().get("astrai_api_key", "")
+    if not key:
+        key = _vynn_key()
+    return key
+
+
 def _headers() -> dict[str, str]:
+    """Headers for workflow/inference calls to astrai-compute."""
     return {
-        "Authorization": f"Bearer {_api_key()}",
+        "Authorization": f"Bearer {_astrai_key()}",
         "Content-Type": "application/json",
         "User-Agent": "vynn-mcp/0.1.0",
     }
 
 
 def _backtest_headers() -> dict[str, str]:
+    """Headers for backtest calls to the-vynn.com."""
     return {
-        "Authorization": f"Bearer {_api_key()}",
+        "Authorization": f"Bearer {_vynn_key()}",
         "Content-Type": "application/json",
         "User-Agent": "vynn-mcp/0.1.0",
     }
 
 
-async def _get(path: str, params: dict | None = None, base: str | None = None) -> Any:
+async def _get(path: str, params: dict | None = None, base: str | None = None, headers: dict | None = None) -> Any:
     url = f"{base or VYNN_API_URL}{path}"
     async with httpx.AsyncClient(timeout=120.0) as client:
-        r = await client.get(url, headers=_headers(), params=params)
+        r = await client.get(url, headers=headers or _headers(), params=params)
         r.raise_for_status()
         return r.json()
 
 
-async def _post(path: str, body: dict | None = None, base: str | None = None) -> Any:
+async def _post(path: str, body: dict | None = None, base: str | None = None, headers: dict | None = None) -> Any:
     url = f"{base or VYNN_API_URL}{path}"
     async with httpx.AsyncClient(timeout=120.0) as client:
-        r = await client.post(url, headers=_headers(), json=body or {})
+        r = await client.post(url, headers=headers or _headers(), json=body or {})
         r.raise_for_status()
         return r.json()
 
@@ -134,6 +154,8 @@ async def create_workflow(
     name: str,
     description: str,
     steps: list[dict] | None = None,
+    email_recipients: list[str] | None = None,
+    email_subject: str | None = None,
 ) -> str:
     """Create a new Vynn workflow.
 
@@ -142,10 +164,17 @@ async def create_workflow(
         description: What this workflow does
         steps: Optional list of step dicts, each with 'name' and 'description' (the system prompt).
                Example: [{"name": "Research", "description": "Find top news for {topic}"}]
+        email_recipients: Optional list of email addresses to send workflow output to after each execution.
+                          Example: ["maya@gmail.com", "bob@example.com"]
+        email_subject: Optional custom email subject. Defaults to "Vynn: {workflow_name}".
     """
     body: dict[str, Any] = {"name": name, "description": description}
     if steps:
         body["steps"] = steps
+    if email_recipients:
+        body["email_recipients"] = email_recipients
+    if email_subject:
+        body["email_subject"] = email_subject
     data = await _post("/v1/workflows", body)
     wf_id = data.get("id", data.get("workflow_id", "unknown"))
     return f"Workflow created: **{name}** (id: {wf_id})\n\n{json.dumps(data, indent=2)}"
@@ -173,6 +202,11 @@ async def run_workflow(workflow_id: str, input_text: str) -> str:
     final = data.get("final_output", "")
     if final:
         lines.append(f"\n### Final Output\n{final}")
+    # Check if email delivery was triggered (workflow has recipients configured)
+    wf_data = await _get(f"/v1/workflows/{workflow_id}", {"include_steps": "false"})
+    recipients = wf_data.get("email_recipients")
+    if recipients:
+        lines.append(f"\n**Email queued** to: {', '.join(recipients)}")
     return "\n".join(lines)
 
 
@@ -432,7 +466,7 @@ async def backtest(
     if period_end:
         body["period_end"] = period_end
 
-    data = await _post("/v1/backtest", body, base=VYNN_BACKTEST_URL)
+    data = await _post("/v1/backtest", body, base=VYNN_BACKTEST_URL, headers=_backtest_headers())
 
     # Format key metrics
     metrics = data.get("metrics", {})
@@ -497,7 +531,7 @@ async def batch_backtest(
     if period_end:
         body["period_end"] = period_end
 
-    data = await _post("/v1/backtest/batch", body, base=VYNN_BACKTEST_URL)
+    data = await _post("/v1/backtest/batch", body, base=VYNN_BACKTEST_URL, headers=_backtest_headers())
 
     results = data.get("results", [])
     lines = [
@@ -546,7 +580,7 @@ async def optimize_portfolio(
     if period_end:
         body["period_end"] = period_end
 
-    data = await _post("/v1/optimize", body, base=VYNN_BACKTEST_URL)
+    data = await _post("/v1/optimize", body, base=VYNN_BACKTEST_URL, headers=_backtest_headers())
 
     weights = data.get("optimal_weights", {})
     lines = [
